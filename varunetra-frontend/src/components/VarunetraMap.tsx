@@ -150,7 +150,7 @@ export default function VarunetraMap({ aisShips = [] }: VarunetraMapProps) {
     maplibregl.setWorkerUrl(`/vendor/maplibre/${maplibregl.getVersion()}/maplibre-gl-worker.mjs`);
     const map = new maplibregl.Map({
       container,
-      style: 'https://basemaps.cartocdn.com/gl/dark-matter-gl-style/style.json',
+      style: '/dark-matter-style.json',
       center: [72.5, 18.5],
       zoom: 8,
       pitch: 30,

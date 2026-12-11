@@ -5,10 +5,12 @@ const compression = require('compression');
 const express = require('express');
 const prisma = require('./db/prismaClient');
 const spillRoutes = require('./routes/spillRoutes');
-const { startSpillCacheRefresh } = require('./controllers/spillController');
+const { startSpillCacheRefresh, refreshSpillsCache } = require('./controllers/spillController');
 const aisRoutes = require('./routes/ais');
+const { startRedisPubSub } = require('./services/redisPubSub');
 
 const app = express();
+const sseClients = new Set();
 const parsedPort = Number.parseInt(process.env.PORT || '3001', 10);
 const PORT = Number.isInteger(parsedPort) && parsedPort > 0 ? parsedPort : 3001;
 
@@ -18,6 +20,17 @@ app.use(express.json());
 app.use('/api/v1/spills', spillRoutes);
 app.use('/api/v1/slicks', spillRoutes);
 app.use('/api/v1/vessels', aisRoutes.router);
+
+app.get('/api/v1/events/stream', (req, res) => {
+  res.writeHead(200, {
+    'Content-Type': 'text/event-stream',
+    'Cache-Control': 'no-cache',
+    Connection: 'keep-alive',
+  });
+  res.write(': connected\n\n');
+  sseClients.add(res);
+  req.on('close', () => sseClients.delete(res));
+});
 
 /**
  * Global error handler
@@ -48,6 +61,20 @@ app.listen(PORT, () => {
   console.log(`🚀 Server is running on port ${PORT}`);
   startSpillCacheRefresh();
   aisRoutes.startAisStream();
+  startRedisPubSub({
+    onRefresh: event => {
+      console.info(`[PubSub] Refreshing spill cache after ${event.event_type}`);
+      void refreshSpillsCache().catch(error => {
+        console.error('[PubSub] Cache refresh failed:', error);
+      });
+    },
+    onEvent: event => {
+      const payload = `event: ${event.event_type}\ndata: ${JSON.stringify(event)}\n\n`;
+      for (const client of sseClients) {
+        client.write(payload);
+      }
+    },
+  });
 
   prisma.$queryRaw`SELECT 1`
     .then(() => {

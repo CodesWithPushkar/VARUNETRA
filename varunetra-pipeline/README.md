@@ -1,71 +1,93 @@
-# VARUNETRA automated SAR pipeline
+# VARUNETRA Automated SAR & Attribution Pipeline
 
-The Python pipeline reads target areas from `targets.csv`, downloads the newest matching Sentinel-1 IW GRD scene for each row from Copernicus Data Space Ecosystem (CDSE), and runs preprocessing, slick extraction, filtering, age estimation, and database ingestion. The Python scripts connect directly to Neon through `DATABASE_URL`; they do not call or modify the Node.js backend.
+## Folder Structure
+
+```text
+varunetra-pipeline/
+├── config/                    # Target bounding boxes & date ranges (targets.csv)
+├── src/
+│   ├── paths.py               # Central path constants
+│   ├── orchestrator/          # part1_detect.py, part2_attribute.py, store_slicks.py
+│   ├── queue/                 # broker.py, contracts.py, producer.py, part1_workers.py, part2_workers.py
+│   ├── stages/                # stage1_download .. stage9_rank + attribution/
+│   ├── db/                    # create_schema.py
+│   └── tools/                 # check_setup.py, export_currents.py, validate_currents.py
+├── tests/                     # test_queue_pubsub.py (pytest suite)
+├── samples/                   # Reference GeoJSON/CSV outputs from prior runs
+├── data/                      # Gitignored runtime downloads, interim files, caches, outputs & logs
+├── legacy/                    # Archived superseded scripts
+├── docker-compose.queue.yml   # Local Redis 7 broker for Queue + Pub/Sub mode
+├── requirements.txt           # Part 1 + Stage 5 Python dependencies
+└── requirements-parcels.txt   # Stages 6-9 (Parcels 3) dependencies
+```
 
 ## Setup
 
 1. Install ESA SNAP and make its `gpt` executable available on `PATH`.
 2. Ensure the trained model exists at `../model/best_model.pth` relative to this folder.
-3. Configure `DATABASE_URL`, `COPERNICUS_USERNAME`, and `COPERNICUS_PASSWORD` in the local `.env`. Use `.env.example` as a template. Never commit `.env`.
-4. Install Python dependencies:
-
+3. Configure `DATABASE_URL`, `COPERNICUS_USERNAME`, and `COPERNICUS_PASSWORD` in `.env` (use `.env.example` as a template).
+4. Install Part 1 + Stage 5 dependencies:
    ```powershell
    python -m pip install -r requirements.txt
    ```
+5. Install Stages 6–9 (Parcels 3) dependencies in a separate Python 3.10–3.13 environment and point `STAGE_6_9_PYTHON` to it:
+   ```powershell
+   py -3.10 -m venv .venv-69
+   .\.venv-69\Scripts\Activate.ps1
+   python -m pip install -r .\requirements-parcels.txt
+   ```
+6. Edit `config/targets.csv` with each location's bounding box and inclusive date range (`YYYY-MM-DD`).
 
-5. Edit `targets.csv` with each location's bounding box and inclusive date range (`YYYY-MM-DD`).
+## Run (Queue + Pub/Sub Mode — Recommended)
 
-## Run
-
-From this directory:
-
-```powershell
-python pipeline.py --targets-csv targets.csv
-```
-
-For each CSV row, the downloader searches CDSE and processes the newest matching scene in the requested date range. It reports the downloaded ZIP's absolute path and exact acquisition time as JSON for the orchestrator. A failed download or processing stage is logged against that location, and the next CSV row is still attempted. The command exits non-zero if any target fails.
-
-Products and intermediate outputs are stored under `downloads/`, `out/`, `sweep/`, `stage-4/`, and `stage-5/`. The large download and generated output directories are ignored by Git.
-
-## Standalone Steps 5-9 environment
-
-Steps 5-9 use a separate virtual environment and dependency list so the Steps 1-4 environment remains unchanged. From this directory, in Windows PowerShell:
+Start Redis using Docker:
 
 ```powershell
-py -3.10 -m venv .venv
-.\.venv\Scripts\Activate.ps1
-python -m pip install --upgrade pip
-python -m pip install -r .\steps5-9-requirements.txt
+docker compose -f docker-compose.queue.yml up -d
 ```
 
-Run the backtracking and AIS matcher directly:
+Then run the producer and decoupled workers (each worker can scale horizontally in its own terminal/container):
 
 ```powershell
-python .\varunetra_steps5_9.py `
-  --spill_id "varunetra_48939049" `
-  --geojson_path "C:\data\slick_polygon.geojson" `
-  --forcing_nc "C:\data\currents_wind.nc" `
-  --ais_data "C:\data\historical_ais.csv"
+# 1. Enqueue target areas onto varunetra:queue:download
+python src/queue/producer.py --targets-csv config/targets.csv
+
+# 2. Part 1 workers (run in separate terminals for parallel stages)
+python src/queue/part1_workers.py --stage download
+python src/queue/part1_workers.py --stage preprocess
+python src/queue/part1_workers.py --stage detect
+
+# 3. Part 2 Pub/Sub listener + Stage 5 scatter + parallel Parcels 3 backtrack workers
+python src/queue/part2_workers.py --role subscriber
+python src/queue/part2_workers.py --role age
+.\.venv-69\Scripts\python.exe src/queue/part2_workers.py --role backtrack
 ```
 
-The GeoJSON must contain `scene_time_utc` or `scene_time`; otherwise pass `--t_obs` as an ISO 8601 timestamp with a timezone offset. The NetCDF must contain `uo`, `vo`, `u10`, and `v10` on compatible grids/times. `--ais_data` currently accepts a NOAA-style AIS CSV. Set `NEON_DATABASE_URL` in the PowerShell process before running to persist results; use `--dry-run` to skip database writes.
+### How the Queue + Pub/Sub Architecture Works
+* **Work Queues (`RPUSH`/`BLPOP`):** `varunetra:queue:download` → `preprocess` → `detect` → `age` → `backtrack` decouple I/O, SNAP CPU, GPU inference, and Parcels 3 workers so multiple scenes and slicks run in parallel.
+* **Claim-Check (`ArtifactStore`):** Large `.SAFE.zip` and `~6.8 GB` GeoTIFF rasters remain in `data/interim/<scene_tag>/`; only lightweight JSON URI pointers pass through Redis.
+* **Pub/Sub Fan-Out (`varunetra:events`):** Stage 4 publishes `slicks.detected` simultaneously to Part 2 (triggering aging + per-slick Scatter-Gather fan-out onto `varunetra:queue:backtrack`) and `varunetra-backend` (triggering immediate GeoJSON cache refresh + SSE push).
+* **Resilience:** Idempotency keys (`varunetra:seen:*`) prevent duplicate runs, and failures retry up to `max_attempts=3` before routing to the Dead-Letter Queue (`varunetra:queue:dlq`) and publishing `pipeline.failed`.
 
-## Stages 6-9: backtrack and vessel ranking
-
-Runs automatically after `db_ingest.py` (added to `pipeline.py`). It needs its own Python 3.10 to 3.13 environment because Parcels 3 does not support the main Python used for stages 1-5.
+## Tests
 
 ```powershell
-py -3.10 -m venv .venv-69
-.\.venv-69\Scripts\Activate.ps1
-python -m pip install -r .\steps6-9-requirements.txt
+python -m pytest tests/test_queue_pubsub.py -v
 ```
 
-Set `STAGE_6_9_PYTHON` in `.env` to `.venv-69\Scripts\python.exe`. Set the CMEMS and CDS keys listed in `.env.example`. To run only this step on an existing scene:
+## Run (Sequential CLI Mode)
+
+From `varunetra-pipeline/`:
 
 ```powershell
-python .\stage-6-9\run_stages.py --scene-time 2026-09-18T01:02:38+00:00
+# Pre-flight check
+python src/tools/check_setup.py
+
+# Part 1: Download Sentinel-1 -> SNAP -> U-Net Detect -> Filter -> Store in Neon
+python src/orchestrator/part1_detect.py --targets-csv config/targets.csv
+
+# Part 2: Age estimation -> CMEMS/ERA5 forcing -> Parcels 3 backtrack -> AIS vessel ranking
+python src/orchestrator/part2_attribute.py
 ```
 
-Outputs: `stage-6-9/out/<spill_id>/` (backtrack NetCDF, ranking JSON, origin heatmap), `stage-6/cache/` (forcing), and Neon tables `spills`, `snapshots`, `spill_ais`, `vessel_rankings`.
-
-For testing without live AIS, set `AIS_SOURCE=csv` and `AIS_CSV_PATH` to a MarineCadastre file that covers the slick area.
+Intermediate outputs and logs are written under `data/` (`data/downloads/`, `data/interim/`, `data/cache/`, `data/outputs/`, `data/logs/`).

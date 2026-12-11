@@ -12,3 +12,4 @@ global-land-mask
 matplotlib
 torch
 segmentation-models-pytorch
+redis>=5.0.0

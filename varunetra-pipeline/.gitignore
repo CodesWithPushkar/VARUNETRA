@@ -1,9 +1,7 @@
 .env
 .venv/
+.venv-69/
 **/__pycache__/
 **/*.py[cod]
-downloads/
-out/
-stage-6/cache/
-stage-6-9/out/
-stage-7/out/
+data/
+!data/.gitkeep
